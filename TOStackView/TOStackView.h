@@ -33,11 +33,19 @@ typedef NS_ENUM(NSInteger, TOStackViewAlignment) {
     TOStackViewAlignmentBottom    // Elements are aligned along the bottom
 };
 
+/// How the available space along the stack's axis is distributed.
+typedef NS_ENUM(NSInteger, TOStackViewDistribution) {
+    /// Pins the ends and centers the middle item in odd-sized stacks when space permits.
+    /// Falls back to equal spacing when centering would violate minimumSpacing.
+    TOStackViewDistributionToolbar,
+    /// Uses equal gaps between items, pinning the first and last to the edges.
+    TOStackViewDistributionEqualSpacing
+};
+
 /// A basic container view that handles laying out
 /// a collection of subviews in a vertical or horizontal alignment.
-/// Unlike `UIStackView`, it usese manual frame layout, and is designed
-/// for really simplistic use cases where leveraging the full power
-/// of Auto Layout, and the performance overhead isn't required.
+/// Uses manual layout of caller-sized children. Hidden children are excluded.
+/// Child sizes are read from their bounds; the stack does not resize them.
 NS_SWIFT_NAME(StackView)
 @interface TOStackView : UIView
 
@@ -58,25 +66,42 @@ NS_SWIFT_NAME(StackView)
 /// The layout alignment of the arranged subviews
 @property (nonatomic, assign) TOStackViewAlignment alignment;
 
-/// The minimum allowed spacing between each element
+/// The layout distribution. Defaults to TOStackViewDistributionToolbar.
+@property (nonatomic, assign) TOStackViewDistribution distribution;
+
+/// The minimum gap between visible children. Defaults to 20; negative or non-finite values become zero.
+/// If bounds are too small, children overflow the trailing edge instead of overlapping.
 @property (nonatomic, assign) CGFloat minimumSpacing;
 
 /// Add another arranged subview to the stack view
 - (void)addArrangedSubview:(UIView *)subview;
 
-/// Remove a specific subview from the stack view
+/// Removes the view from both the arrangement and the view hierarchy.
+/// Direct removal or reparenting also removes its arrangement and additional offset.
 - (void)removeArrangedSubview:(UIView *)subview;
 
-/// Insert a new subview at a specific index
+/// Inserts a new view or moves an existing view to the final index, without duplication.
+/// An index equal to the current count appends. Out-of-range indices raise NSRangeException.
 - (void)insertArrangedSubview:(UIView *)subview atIndex:(NSInteger)index;
 
-/// Set an additional offset for a view. Useful for views with their own internal padding.
-- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index;
+/// Sets a physical x/y offset after layout, without changing the measured size.
+/// Offsets can intentionally move children outside the stack or into their neighbors.
+- (void)setAdditionalOffset:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index;
 
-/// Set an additional offset for a view. Useful for views with their own internal padding.
-- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubview:(UIView *)view;
+/// Sets an offset for an arranged child. Non-arranged views are ignored.
+- (void)setAdditionalOffset:(CGPoint)offset forArrangedSubview:(UIView *)view;
 
-/// Resizes the view to fit around all of the subviews
+/// Compatibility aliases for the original misspelled selectors.
+- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index
+    __attribute__((deprecated("Use setAdditionalOffset:forArrangedSubviewAtIndex:")));
+- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubview:(UIView *)view
+    __attribute__((deprecated("Use setAdditionalOffset:forArrangedSubview:")));
+
+/// Measures visible children's bounds plus minimum gaps, without mutating any frames.
+/// The proposed size is ignored: children are never compressed or measured automatically.
+- (CGSize)sizeThatFits:(CGSize)size;
+
+/// Resizes the stack to sizeThatFits:. Call again after changing a child's size.
 - (void)sizeToFit;
 
 @end

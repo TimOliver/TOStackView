@@ -1,13 +1,21 @@
 name: CI
 
-on: [push]
+on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
+  test:
     runs-on: macos-latest
-
     steps:
-    - uses: actions/checkout@v1
-    - name: Run a one-line script
-      run: xcodebuild -project TOStackViewExample.xcodeproj -scheme TOStackViewExample -destination 'platform=iOS Simulator,name=iPhone 11' test
+      - uses: actions/checkout@v6
+      - name: Run regression tests on an installed simulator
+        run: scripts/test.sh -only-testing:TOStackViewTests/TOStackViewTests
+      - name: Build downstream Swift package consumer
+        working-directory: Tests/SwiftPackageSmokeTest
+        run: >-
+          xcodebuild -scheme TOStackViewPackageSmokeTest
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath ../../build/Package
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO build

@@ -72,6 +72,9 @@
 
 - (void)viewWillLayoutSubviews
 {
+    [super viewWillLayoutSubviews];
+    // Children are caller-sized. sizeToFit measures their bounds plus the minimum gaps.
+    // Toolbar distribution (the default) keeps the middle button centered when it fits.
     // Size the stack view around the content
     [self.stackView sizeToFit];
 

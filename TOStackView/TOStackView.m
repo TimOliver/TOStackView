@@ -22,300 +22,326 @@
 
 
 #import "TOStackView.h"
+#import <math.h>
+
+static void *TOStackViewHiddenContext = &TOStackViewHiddenContext;
 
 @interface TOStackView () {
-    NSMutableArray *_arrangedSubviews;
+    NSMutableArray<UIView *> *_arrangedSubviews;
     NSMapTable<UIView *, NSValue *> *_additionalViewOffsets;
 }
-
 @end
 
 @implementation TOStackView
 
-- (instancetype)initWithLayoutAxis:(UILayoutConstraintAxis)axis
+- (instancetype)initWithFrame:(CGRect)frame
 {
-    if (self = [super initWithFrame:CGRectZero]) {
-        _axis = axis;
+    if (self = [super initWithFrame:frame]) {
         [self commonInit];
     }
+    return self;
+}
 
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    if (self = [super initWithCoder:coder]) {
+        [self commonInit];
+    }
+    return self;
+}
+
+- (instancetype)initWithLayoutAxis:(UILayoutConstraintAxis)axis
+{
+    if (self = [self initWithFrame:CGRectZero]) {
+        _axis = axis;
+    }
     return self;
 }
 
 - (instancetype)initWithArrangedSubviews:(NSArray<__kindof UIView *> *)subviews
 {
-    if (self = [super initWithFrame:CGRectZero]) {
-        _arrangedSubviews = [NSMutableArray arrayWithArray:subviews];
-
-        // Add the arranged subviews to our hierarchy
+    if (self = [self initWithFrame:CGRectZero]) {
         for (UIView *subview in subviews) {
-            [self addSubview:subview];
+            [self addArrangedSubview:subview];
         }
-
-        [self commonInit];
         [self sizeToFit];
     }
-
     return self;
 }
 
 - (void)commonInit
 {
+    _arrangedSubviews = [NSMutableArray array];
     _minimumSpacing = 20;
+    // This container owns placement; autoresizing masks must not change caller-sized children.
+    self.autoresizesSubviews = NO;
+}
+
+- (void)dealloc
+{
+    for (UIView *view in _arrangedSubviews) {
+        [view removeObserver:self forKeyPath:@"hidden" context:TOStackViewHiddenContext];
+    }
+    // UIView tears down its hierarchy after this method and may call willRemoveSubview:.
+    [_arrangedSubviews removeAllObjects];
+}
+
+#pragma mark - Arranged Subviews -
+
+- (NSArray<UIView *> *)arrangedSubviews
+{
+    return [_arrangedSubviews copy];
 }
 
 - (void)addArrangedSubview:(UIView *)subview
 {
-    // We might get strange behaviour if we store the same view twice
     if ([_arrangedSubviews containsObject:subview]) { return; }
+    [self insertArrangedSubview:subview atIndex:_arrangedSubviews.count];
+}
 
-    // Add to the hierarchy
-    [_arrangedSubviews addObject:subview];
-    [self addSubview:subview];
-
-    // Set a new layout pass
+- (void)insertArrangedSubview:(UIView *)subview atIndex:(NSInteger)index
+{
+    if (index < 0 || (NSUInteger)index > _arrangedSubviews.count) {
+        [NSException raise:NSRangeException format:@"Arranged subview index %ld is out of range", (long)index];
+    }
+    NSParameterAssert(subview != nil);
+    if ([_arrangedSubviews containsObject:subview]) {
+        [_arrangedSubviews removeObject:subview];
+        index = MIN(index, (NSInteger)_arrangedSubviews.count);
+    } else {
+        // Reparent before registering, so the old container can finish its cleanup.
+        [self addSubview:subview];
+        [subview addObserver:self forKeyPath:@"hidden" options:0 context:TOStackViewHiddenContext];
+    }
+    [_arrangedSubviews insertObject:subview atIndex:index];
     [self setNeedsLayout];
 }
 
 - (void)removeArrangedSubview:(UIView *)subview
 {
-    // Make sure it's a view currently in the stack view
     if (![_arrangedSubviews containsObject:subview]) { return; }
-
-    // Remove the subview from all retaining references
+    // willRemoveSubview: handles all bookkeeping, including direct removal/reparenting.
     [subview removeFromSuperview];
-    [_arrangedSubviews removeObject:subview];
-
-    // Trigger a new layout
-    [self setNeedsLayout];
 }
 
-- (void)insertArrangedSubview:(UIView *)subview atIndex:(NSInteger)index
+- (void)willRemoveSubview:(UIView *)subview
 {
-    // Make sure it's a view currently in the stack view
-    if (![_arrangedSubviews containsObject:subview]) { return; }
+    if ([_arrangedSubviews containsObject:subview]) {
+        [subview removeObserver:self forKeyPath:@"hidden" context:TOStackViewHiddenContext];
+        [_arrangedSubviews removeObject:subview];
+        [_additionalViewOffsets removeObjectForKey:subview];
+        [self setNeedsLayout];
+    }
+    [super willRemoveSubview:subview];
+}
 
-    // Insert the view at the desired index
-    [self addSubview:subview];
-    [_arrangedSubviews insertObject:subview atIndex:index];
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                       change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context
+{
+    if (context == TOStackViewHiddenContext) {
+        [self setNeedsLayout];
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
+}
 
-    // Trigger a new layout pass
+- (NSArray<UIView *> *)visibleArrangedSubviews
+{
+    NSMutableArray<UIView *> *views = [NSMutableArray arrayWithCapacity:_arrangedSubviews.count];
+    for (UIView *view in _arrangedSubviews) {
+        if (!view.hidden) { [views addObject:view]; }
+    }
+    return views;
+}
+
+#pragma mark - Measurement -
+
+- (CGSize)fittingSizeForViews:(NSArray<UIView *> *)views
+{
+    BOOL horizontal = self.axis == UILayoutConstraintAxisHorizontal;
+    CGFloat length = 0, breadth = 0;
+    for (UIView *view in views) {
+        CGSize size = view.bounds.size;
+        length += horizontal ? size.width : size.height;
+        breadth = MAX(breadth, horizontal ? size.height : size.width);
+    }
+    if (views.count > 1) { length += (views.count - 1) * self.minimumSpacing; }
+    return horizontal ? CGSizeMake(length, breadth) : CGSizeMake(breadth, length);
+}
+
+- (CGSize)sizeThatFits:(CGSize)size
+{
+    return [self fittingSizeForViews:[self visibleArrangedSubviews]];
+}
+
+- (void)sizeToFit
+{
+    CGSize size = [self sizeThatFits:CGSizeZero];
+    // Preserve the local leading/top corner, and avoid writing an undefined transformed frame.
+    CGRect bounds = self.bounds;
+    CGPoint delta = CGPointMake((size.width - bounds.size.width) * 0.5,
+                               (size.height - bounds.size.height) * 0.5);
+    CGAffineTransform transform = self.transform;
+    CGPoint center = self.center;
+    center.x += transform.a * delta.x + transform.c * delta.y;
+    center.y += transform.b * delta.x + transform.d * delta.y;
+    bounds.size = size;
+    self.bounds = bounds;
+    self.center = center;
     [self setNeedsLayout];
 }
 
-#pragma mark - View Layout -
+#pragma mark - Layout -
+
+- (BOOL)isRightToLeft
+{
+    if (@available(iOS 10.0, *)) {
+        return self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    }
+    return [UIView userInterfaceLayoutDirectionForSemanticContentAttribute:self.semanticContentAttribute] ==
+        UIUserInterfaceLayoutDirectionRightToLeft;
+}
+
+- (CGFloat)crossAxisOffsetForView:(UIView *)view rightToLeft:(BOOL)rightToLeft
+{
+    CGSize available = self.bounds.size;
+    CGSize size = view.bounds.size;
+    if (self.axis == UILayoutConstraintAxisHorizontal) {
+        switch (self.alignment) {
+            case TOStackViewAlignmentTop: return 0;
+            case TOStackViewAlignmentBottom: return available.height - size.height;
+            default: {
+                // Preserve the original optical adjustment. This is not text-baseline alignment.
+                UIEdgeInsets insets = view.viewForFirstBaselineLayout.alignmentRectInsets;
+                return MAX(0, (available.height - size.height) * 0.5 + insets.bottom - insets.top);
+            }
+        }
+    }
+    switch (self.alignment) {
+        case TOStackViewAlignmentLeading: return rightToLeft ? available.width - size.width : 0;
+        case TOStackViewAlignmentTrailing: return rightToLeft ? 0 : available.width - size.width;
+        default: return (available.width - size.width) * 0.5;
+    }
+}
 
 - (void)layoutSubviews
 {
     [super layoutSubviews];
+    NSArray<UIView *> *views = [self visibleArrangedSubviews];
+    NSUInteger count = views.count;
+    if (count == 0) { return; }
 
-    // Save the size we have to work with
-    CGSize size = self.frame.size;
+    BOOL horizontal = self.axis == UILayoutConstraintAxisHorizontal;
+    BOOL rightToLeft = [self isRightToLeft];
+    CGRect bounds = self.bounds;
+    CGFloat available = horizontal ? bounds.size.width : bounds.size.height;
+    CGSize fittingSize = [self fittingSizeForViews:views];
+    CGFloat required = horizontal ? fittingSize.width : fittingSize.height;
+    CGFloat length = MAX(available, required);
+    CGFloat gap = count > 1 ? self.minimumSpacing + (length - required) / (count - 1) : 0;
+    CGFloat leadingGap = gap, trailingGap = gap;
+    NSUInteger middle = count / 2;
+    CGFloat middleOffset = 0;
+    BOOL centerMiddle = NO;
 
-    // Capture whether we are laying out vertically or horizontal
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-
-    // Manually lay out the first and last views
-    UIView *firstView = _arrangedSubviews.firstObject;
-    [self layoutSubview:firstView offset:0.0f];
-
-    // Align the last view manually since relying on floating point offsets
-    // can sometimes result with it either over or under shooting it
-    UIView *lastView = _arrangedSubviews.lastObject;
-    [self layoutSubview:lastView offset:0.0f];
-
-    // If we have an odd number of views, align the middle one in the center
-    UIView *midView = nil;
-    NSInteger midIndex = floorf((CGFloat)_arrangedSubviews.count / 2.0f);
-    if (_arrangedSubviews.count % 2 != 0) {
-        // In cases where the views aren't the same size, disregard aligning to the middle
-        CGFloat minimumOffset = 0.0;
-        for (NSInteger i = 0; i < midIndex; i++) {
-            CGRect frame = [_arrangedSubviews[i] frame];
-            minimumOffset += isHorizontal ? CGRectGetWidth(frame) : CGRectGetHeight(frame);
-            minimumOffset += _minimumSpacing;
+    if (self.distribution == TOStackViewDistributionToolbar && count > 2 && count % 2 == 1) {
+        CGFloat leadingLength = 0, trailingLength = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            CGFloat childLength = horizontal ? views[i].bounds.size.width : views[i].bounds.size.height;
+            if (i < middle) { leadingLength += childLength; }
+            else if (i > middle) { trailingLength += childLength; }
         }
-        midView = _arrangedSubviews[midIndex];
-        CGSize viewSize = midView.frame.size;
-        CGFloat offset = isHorizontal ? MAX((size.width - viewSize.width) * 0.5f, minimumOffset):
-                                        MAX((size.height - viewSize.height) * 0.5f, minimumOffset);
-        [self layoutSubview:midView offset:offset];
+        CGFloat middleLength = horizontal ? views[middle].bounds.size.width : views[middle].bounds.size.height;
+        middleOffset = (length - middleLength) * 0.5;
+        leadingGap = (middleOffset - leadingLength) / middle;
+        trailingGap = (length - middleOffset - middleLength - trailingLength) / middle;
+        centerMiddle = leadingGap >= self.minimumSpacing && trailingGap >= self.minimumSpacing;
     }
 
-    // Work out the spacing of the remaining views between the first, last and optionally mid
-    if (midView != nil) {
-        [self layoutSubviewsBetween:firstView lastView:midView];
-        [self layoutSubviewsBetween:midView lastView:lastView];
-    } else {
-        [self layoutSubviewsBetween:firstView lastView:lastView];
+    CGFloat offset = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        UIView *view = views[i];
+        CGSize size = view.bounds.size;
+        CGFloat childLength = horizontal ? size.width : size.height;
+        // Anchor key positions explicitly to avoid accumulated floating-point error.
+        if (centerMiddle && i == middle) { offset = middleOffset; }
+        if (count > 1 && i == count - 1) { offset = length - childLength; }
+        CGFloat cross = [self crossAxisOffsetForView:view rightToLeft:rightToLeft];
+        CGFloat x = horizontal ? (rightToLeft ? available - offset - childLength : offset) : cross;
+        CGFloat y = horizontal ? cross : offset;
+        CGPoint adjustment = [[_additionalViewOffsets objectForKey:view] CGPointValue];
+        view.center = CGPointMake(bounds.origin.x + x + size.width * 0.5 + adjustment.x,
+                                  bounds.origin.y + y + size.height * 0.5 + adjustment.y);
+        offset += childLength + (centerMiddle ? (i < middle ? leadingGap : trailingGap) : gap);
     }
-
-    // After all of the spacing and layout is complete, add an additional offsets to specific views
-    [self applyAdditionalOffsetsToSubviews];
 }
 
-- (void)layoutSubviewsBetween:(UIView *)firstView lastView:(UIView *)lastView
+#pragma mark - Offsets -
+
+- (void)setAdditionalOffset:(CGPoint)offset forArrangedSubview:(UIView *)view
 {
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-
-    NSInteger firstIndex = [_arrangedSubviews indexOfObject:firstView];
-    NSInteger lastIndex = [_arrangedSubviews indexOfObject:lastView];
-
-    // Work out the number of remaining in-between views on either side
-    NSInteger inBetweenCount = (lastIndex - firstIndex) - 1;
-
-    // Work out usable space for left hand views
-    CGFloat spacing = [self spacingBetween:firstView lastView:lastView];
-
-    // Divide that by the number of in between
-    CGFloat segmentWidth = spacing / (CGFloat)inBetweenCount;
-
-    // Work out segment starting point
-    CGRect frame = firstView.frame;
-    CGFloat offset = isHorizontal ? CGRectGetMaxX(frame) : CGRectGetMaxY(frame);
-
-    for (NSInteger i = firstIndex + 1; i < lastIndex; i++) {
-        UIView *subview = _arrangedSubviews[i];
-        CGSize viewSize = subview.frame.size;
-        CGFloat viewOffset = offset + (segmentWidth * 0.5f);
-        viewOffset -= (isHorizontal ? viewSize.width : viewSize.height) * 0.5f;
-        [self layoutSubview:subview offset:viewOffset];
-        offset += segmentWidth;
-    }
-}
-
-- (CGFloat)spacingBetween:(UIView *)firstView lastView:(UIView *)lastView
-{
-    CGRect firstFrame = firstView.frame;
-    CGRect lastFrame = lastView.frame;
-
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-    if (isHorizontal) {
-        return CGRectGetMinX(lastFrame) - CGRectGetMaxX(firstFrame);
-    }
-
-    return CGRectGetMinY(lastFrame) - CGRectGetMaxY(firstFrame);
-}
-
-- (void)layoutSubview:(UIView *)subview offset:(CGFloat)offset
-{
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-
-    // Manually override for first and last frames
-    if (subview == _arrangedSubviews.firstObject) {
-        offset = 0.0f;
-    } else if (subview == _arrangedSubviews.lastObject) {
-        CGSize frameSize = self.frame.size;
-        CGSize size = subview.frame.size;
-        offset = isHorizontal ? frameSize.width - size.width :
-                                frameSize.height - size.height;
-    }
-
-    CGRect frame = subview.frame;
-    CGFloat alignment = [self alignmentOffsetForView:subview];
-    frame.origin.x = floorf(isHorizontal ? offset : alignment);
-    frame.origin.y = floorf(isHorizontal ? alignment : offset);
-    subview.frame = frame;
-}
-
-- (CGFloat)alignmentOffsetForView:(UIView *)view
-{
-    // Work out what the perpendicular value of this view should be
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-
-    CGSize frameSize = self.frame.size;
-    CGSize size = view.frame.size;
-
-    // Capture any intrinsic sizing for the view we'll need to adapt
-    UIEdgeInsets insets = [[view viewForFirstBaselineLayout] alignmentRectInsets];
-
-    // When horizontal, we're returning the Y value
-    if (isHorizontal) {
-        switch (self.alignment) {
-            case TOStackViewAlignmentTop:
-                return 0.0f;
-            case TOStackViewAlignmentBottom:
-                return frameSize.height - size.height;
-            default: // Default is center vertical alignment (With baseline adjustments)
-                return MAX(0.0f, ceilf((frameSize.height - size.height) * 0.5f)
-                           + (insets.bottom - insets.top));
-        }
-    } else { // When vertical return the X alignment
-        switch (self.alignment) {
-            // Doesn't conform to right-to-left languages yet. Must fix later.
-            case TOStackViewAlignmentLeading:
-                return 0.0f;
-            case TOStackViewAlignmentTrailing:
-                return frameSize.width - size.width;
-            default: // Default is center alignment
-                return ceilf((frameSize.width - size.width) * 0.5f);
-        }
-    }
-}
-
-- (void)applyAdditionalOffsetsToSubviews
-{
-    if (!_additionalViewOffsets) { return; }
-    for (UIView *subview in _additionalViewOffsets.keyEnumerator) {
-        NSValue *offsetValue = [_additionalViewOffsets objectForKey:subview];
-        CGPoint offset = [offsetValue CGPointValue];
-        subview.frame = ({
-            CGRect frame = subview.frame;
-            frame.origin.x += offset.x;
-            frame.origin.y += offset.y;
-            frame;
-        });
-    }
-}
-
-#pragma mark - View Sizing -
-
-- (void)sizeToFit
-{
-    CGRect frame = self.frame;
-    frame.size = CGSizeZero;
-
-    BOOL isHorizontal = (self.axis == UILayoutConstraintAxisHorizontal);
-
-    // Loop through each subview to aggregate the size
-    NSInteger index = 0;
-    for (UIView *subview in _arrangedSubviews) {
-        if (isHorizontal) {
-            frame.size.height = MAX(frame.size.height, subview.frame.size.height);
-            frame.size.width += subview.frame.size.width;
-        } else {
-            frame.size.width = MAX(frame.size.width, subview.frame.size.width);
-            frame.size.height += subview.frame.size.height;
-        }
-        index++;
-    }
-
-    // Add additional spacing to match minimum allowed amount
-    CGFloat spacing = (_arrangedSubviews.count - 1) * _minimumSpacing;
-    if (isHorizontal) { frame.size.width += spacing; }
-    else { frame.size.height += spacing; }
-
-    self.frame = frame;
-}
-
-- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubview:(UIView *)view {
+    if (![_arrangedSubviews containsObject:view]) { return; }
     if (!_additionalViewOffsets) {
-        _additionalViewOffsets = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
-                                                       valueOptions:NSPointerFunctionsStrongMemory];
+        _additionalViewOffsets = [NSMapTable weakToStrongObjectsMapTable];
     }
-    [_additionalViewOffsets setObject:[NSValue valueWithCGPoint:offset]
-                               forKey:view];
+    if (CGPointEqualToPoint(offset, CGPointZero)) {
+        [_additionalViewOffsets removeObjectForKey:view];
+    } else {
+        [_additionalViewOffsets setObject:[NSValue valueWithCGPoint:offset] forKey:view];
+    }
+    [self setNeedsLayout];
 }
 
-- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index {
-    [self setAdditionalOffest:offset forArrangedSubview:_arrangedSubviews[index]];
-}
-
-#pragma mark - Accessors -
-
-- (NSArray<UIView *> *)arrangedSubviews
+- (void)setAdditionalOffset:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index
 {
-    return [NSArray arrayWithArray:_arrangedSubviews];
+    [self setAdditionalOffset:offset forArrangedSubview:_arrangedSubviews[index]];
+}
+
+- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubview:(UIView *)view
+{
+    [self setAdditionalOffset:offset forArrangedSubview:view];
+}
+
+- (void)setAdditionalOffest:(CGPoint)offset forArrangedSubviewAtIndex:(NSInteger)index
+{
+    [self setAdditionalOffset:offset forArrangedSubviewAtIndex:index];
+}
+
+#pragma mark - Properties -
+
+- (void)setAxis:(UILayoutConstraintAxis)axis
+{
+    if (_axis == axis) { return; }
+    _axis = axis;
+    [self setNeedsLayout];
+}
+
+- (void)setAlignment:(TOStackViewAlignment)alignment
+{
+    if (_alignment == alignment) { return; }
+    _alignment = alignment;
+    [self setNeedsLayout];
+}
+
+- (void)setDistribution:(TOStackViewDistribution)distribution
+{
+    if (_distribution == distribution) { return; }
+    _distribution = distribution;
+    [self setNeedsLayout];
+}
+
+- (void)setMinimumSpacing:(CGFloat)minimumSpacing
+{
+    minimumSpacing = isfinite(minimumSpacing) ? MAX(0, minimumSpacing) : 0;
+    if (_minimumSpacing == minimumSpacing) { return; }
+    _minimumSpacing = minimumSpacing;
+    [self setNeedsLayout];
+}
+
+- (void)setSemanticContentAttribute:(UISemanticContentAttribute)semanticContentAttribute
+{
+    [super setSemanticContentAttribute:semanticContentAttribute];
+    [self setNeedsLayout];
 }
 
 @end
